@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="tl">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Lua Auto Deobfuscator (local)</title>
+<style>
+  body{font-family:system-ui,Arial;margin:18px;background:#081018;color:#e6f3ea}
+  .wrap{max-width:1000px;margin:0 auto}
+  textarea{width:100%;height:260px;background:#07121a;color:#d4ffd9;border:1px solid #123;padding:10px;border-radius:8px;font-family:monospace}
+  select,input[type=text]{width:100%;padding:8px;border-radius:6px;border:1px solid #123;background:#041018;color:#dff}
+  .card{background:#041018;padding:12px;border-radius:10px;border:1px solid #072;}
+  .grid{display:flex;gap:8px;flex-wrap:wrap}
+  label{display:inline-flex;align-items:center;gap:8px}
+  button{background:#2ea043;color:#012;padding:10px 14px;border-radius:8px;border:0;cursor:pointer;font-weight:700}
+  pre{white-space:pre-wrap;background:#02121a;padding:10px;border-radius:8px;color:#bfeacb;overflow:auto}
+  .muted{color:#9fb6a6}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Lua Auto Deobfuscator (local)</h1>
+  <p class="muted">I-paste ang obfuscated Lua at piliin ang transforms. Ang tool na ito <strong>hindi</strong> nagpapatakbo ng code — text transforms lang.</p>
+
+  <div class="card">
+    <label>GitHub raw URL (optional)</label>
+    <input id="rawUrl" placeholder="https://raw.githubusercontent.com/Argian-dotcom/repo/main/file.lua"/>
+    <div style="margin-top:8px">
+      <label>Upload file</label>
+      <input id="fileInput" type="file" accept=".lua,text/*"/>
+    </div>
+    <div style="margin-top:8px">
+      <label>Or paste code below</label>
+      <textarea id="input" placeholder="I-paste ang buong obfuscated Lua dito..."></textarea>
+    </div>
+
+    <div style="margin-top:10px" class="grid">
+      <label><input type="checkbox" id="optChar"> Rebuild <code>string.char(...)</code></label>
+      <label><input type="checkbox" id="optOctal"> Unescape octal (e.g. \123)</label>
+      <label><input type="checkbox" id="optB64" checked> Try base64 decode</label>
+      <label><input type="checkbox" id="optHex"> Try hex decode</label>
+      <label><input type="checkbox" id="optReplaceLoad" checked> Replace base64 inside <code>loadstring(...)</code></label>
+      <label><input type="checkbox" id="optIter"> Iterative passes (repeat transforms)</label>
+    </div>
+
+    <div style="margin-top:10px" class="grid">
+      <button id="fetchBtn">Fetch URL</button>
+      <button id="deobBtn">Deobfuscate</button>
+      <button id="clearBtn">Clear</button>
+    </div>
+  </div>
+
+  <div id="results" style="margin-top:12px"></div>
+</div>
+
+<script>
+/* --- Helper transforms (pure text, no execution) --- */
+
+function safeAtob(s){
+  try{
+    const pad = s.length % 4;
+    if(pad) s += '='.repeat(4-pad);
+    return atob(s);
+  }catch(e){ return null; }
+}
+
+function tryBase64Candidates(text){
+  // find base64-like tokens (length >= 12 to reduce false positives)
+  const found = new Set();
+  const regex = /[A-Za-z0-9+\/]{12,}={0,2}/g;
+  let m; while((m = regex.exec(text)) !== null){
+    found.add(m[0]);
+    if(regex.lastIndex === m.index) regex.lastIndex++;
+  }
+  const decoded = {};
+  for(const s of Array.from(found).slice(0,200)){
+    const out = safeAtob(s);
+    if(out){
+      // decide if printable enough
+      let printable=0;
+      for(let i=0;i<out.length;i++){ const c=out.charCodeAt(i); if(c>=32 && c<127) printable++; }
+      if(out.length && printable/out.length > 0.5){
+        decoded[s] = out;
+      }
+    }
+  }
+  return decoded;
+}
+
+function tryHexDecode(s){
+  try{
+    // remove 0x and non hex
+    let hex = s.replace(/0x/ig,'').replace(/[^0-9a-fA-F]/g,'');
+    if(hex.length % 2 === 1) hex = '0' + hex;
+    const bytes = [];
+    for(let i=0;i<hex.length;i+=2) bytes.push(parseInt(hex.substr(i,2),16));
+    const chars = bytes.map(b => String.fromCharCode(b)).join('');
+    let printable = 0;
+    for(let i=0;i<chars.length;i++){ const c=chars.charCodeAt(i); if(c>=32 && c<127) printable++; }
+    if(chars.length && printable / chars.length > 0.6) return chars;
+  }catch(e){}
+  return null;
+}
+
+function unescapeOctalOnce(text){
+  return text.replace(/\\([0-7]{1,3})/g, (_,oct) => {
+    try{
+      const v = parseInt(oct, 8);
+      if(v>=32 && v<127) return String.fromCharCode(v);
+    }catch(e){}
+    return '\\'+oct;
+  });
+}
+
+function rebuildStringCharOnce(text){
+  // replace string.char(65,66,67) with 'ABC' where safe
+  return text.replace(/string\.char\s*\(\s*([0-9,\s]{1,2000}?)\s*\)/gi, (_,inside) => {
+    try{
+      const nums = inside.split(',').map(x=>parseInt(x.trim())).filter(n=>!isNaN(n)&&n>=0&&n<=255);
+      if(nums.length){
+        return nums.map(n=>String.fromCharCode(n)).join('');
+      }
+    }catch(e){}
+    return _;
+  });
+}
+
+function replaceLoadstringInner(text, decodedMap){
+  // replace loadstring("...base64...") -> loadstring("decoded...") for known decodedMap keys
+  // also handle 'load' and double quotes/single quotes
+  for(const k in decodedMap){
+    const safeK = k.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    const re = new RegExp('(loadstring|load)\\s*\\(\\s*([\'"])' + safeK + '\\2\\s*\\)', 'g');
+    text = text.replace(re, (m,fn,quote)=> `${fn}(${quote}${decodedMap[k]}${quote})`);
+    // also attempt replacing when wrapped in loadstring(base64decode(...)) patterns not handled here
+  }
+  return text;
+}
+
+/* --- Iterative deobfuscation pipeline --- */
+function deobfuscatePipeline(origText, opts, logCallback){
+  let text = origText;
+  let changed = true;
+  let pass = 0;
+  const maxPass = opts.iterative ? 6 : 1;
+
+  while(pass < maxPass && changed){
+    pass++;
+    changed = false;
+    logCallback(`-- pass ${pass} start (len ${text.length})`);
+
+    // 1) rebuild string.char
+    if(opts.char){
+      const t2 = rebuildStringCharOnce(text);
+      if(t2 !== text){ logCallback('applied string.char -> replaced occurrences'); text = t2; changed = true; }
+    }
+
+    // 2) unescape octal
+    if(opts.octal){
+      const t2 = unescapeOctalOnce(text);
+      if(t2 !== text){ logCallback('applied octal unescape'); text = t2; changed = true; }
+    }
+
+    // 3) find base64-like candidates and decode, then optionally replace inside loadstring
+    if(opts.b64){
+      const decoded = tryBase64Candidates(text);
+      const keys = Object.keys(decoded);
+      if(keys.length){
+        logCallback(`found ${keys.length} base64-like candidate(s) -> decoded (first shown)`);
+        // if replaceLoad selected, do replacements inside load/loadstring
+        if(opts.replaceLoad){
+          text = replaceLoadstringInner(text, decoded);
+          logCallback('replaced base64 inside loadstring/load where matched');
+          changed = true;
+        } else {
+          // otherwise append decoded snippets as comment at end (won't change core code)
+          // but here we will not append to main text to keep pipeline pure; we just log
+        }
+      }
+    }
+
+    // 4) try hex decode matches
+    if(opts.hex){
+      // find basic hex-like strings (0x.. or long hex)
+      const hexRegex = /0x[0-9a-fA-F]{6,}|[0-9a-fA-F]{8,}/g;
+      let m; let found=0;
+      while((m = hexRegex.exec(text)) !== null){
+        const candidate = m[0];
+        const dec = tryHexDecode(candidate);
+        if(dec){
+          // replace candidate with decoded text (careful)
+          text = text.replace(candidate, dec);
+          found++; changed = true;
+        }
+      }
+      if(found) logCallback(`hex decode: replaced ${found} hex-like occurrences`);
+    }
+
+    // end of pass
+    logCallback(`-- pass ${pass} end (len ${text.length})`);
+  }
+
+  return text;
+}
+
+/* --- UI wiring --- */
+
+document.getElementById('fileInput').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  if(!f) return;
+  const txt = await f.text();
+  document.getElementById('input').value = txt;
+  alert('File loaded into textbox. Ready to deobfuscate.');
+});
+
+document.getElementById('fetchBtn').addEventListener('click', async () => {
+  const url = document.getElementById('rawUrl').value.trim();
+  if(!url){ alert('Ilagay muna ang raw.githubusercontent URL.'); return; }
+  try{
+    const r = await fetch(url);
+    if(!r.ok) throw new Error('Fetch failed: '+r.status);
+    const txt = await r.text();
+    document.getElementById('input').value = txt;
+    alert('Fetched file content.');
+  }catch(err){ alert('Fetch error: '+err.message); }
+});
+
+document.getElementById('clearBtn').addEventListener('click', () => {
+  document.getElementById('input').value = '';
+  document.getElementById('results').innerHTML = '';
+});
+
+document.getElementById('deobBtn').addEventListener('click', () => {
+  const text = document.getElementById('input').value || '';
+  if(!text.trim()){ alert('I-paste o i-upload muna ang code.'); return; }
+  // options
+  const opts = {
+    char: document.getElementById('optChar').checked,
+    octal: document.getElementById('optOctal').checked,
+    b64: document.getElementById('optB64').checked,
+    hex: document.getElementById('optHex').checked,
+    replaceLoad: document.getElementById('optReplaceLoad').checked,
+    iterative: document.getElementById('optIter').checked
+  };
+
+  const resultsDiv = document.getElementById('results');
+  resultsDiv.innerHTML = '<div class="card"><strong>Running deobfuscation...</strong><div id="log" class="muted" style="margin-top:6px"></div></div>';
+  const logEl = document.getElementById('log');
+
+  function log(s){
+    logEl.textContent += s + '\\n';
+  }
+
+  // run pipeline
+  setTimeout(()=>{
+    try{
+      const output = deobfuscatePipeline(text, opts, log);
+      // show original + decoded
+      resultsDiv.innerHTML += `<div class="card"><h3>Decoded / Deobfuscated result</h3><pre id="decodedPre">${escapeHtml(output)}</pre>
+        <div style="margin-top:8px"><button onclick="copyText()">Copy decoded</button> <button onclick="downloadDecoded()">Download decoded.txt</button></div>
+      </div>`;
+      // append the log in its own card
+      resultsDiv.innerHTML += `<div class="card"><h4>Step log</h4><pre>${escapeHtml(logEl.textContent)}</pre></div>`;
+      // attach copy/download helpers
+      window.copyText = ()=>{ navigator.clipboard.writeText(output).then(()=>alert('Copied decoded text'));}
+      window.downloadDecoded = ()=>{ const a=document.createElement('a'); a.href='data:text/plain;charset=utf-8,'+encodeURIComponent(output); a.download='deobfuscated.txt'; a.click(); }
+    }catch(e){
+      resultsDiv.innerHTML += `<div class="card"><pre>Error during deobfuscation: ${e.message}</pre></div>`;
+    }
+  }, 40);
+});
+
+// small helper
+function escapeHtml(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+</script>
+</body>
+  </html>
